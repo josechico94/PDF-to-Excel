@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PDF → Excel (Datos limpios) • Local</title>
+  <style>
+    :root{--bg:#0b1220;--card:#121a2b;--muted:#94a3b8;--accent:#60a5fa;--text:#e5e7eb}
+    html,body{height:100%}
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Helvetica,Arial,sans-serif;background:linear-gradient(180deg,#0b1220,#0e172a);color:var(--text)}
+    .wrap{max-width:960px;margin:0 auto;padding:32px}
+    h1{font-size:28px;margin:0 0 12px}
+    p.lead{margin:0 0 20px;color:var(--muted)}
+    .card{background:var(--card);border:1px solid rgba(255,255,255,.06);border-radius:16px;box-shadow:0 10px 35px rgba(0,0,0,.35);padding:22px}
+    .row{display:flex;gap:16px;flex-wrap:wrap}
+    .col{flex:1 1 320px}
+    .drop{border:1.5px dashed rgba(255,255,255,.2);border-radius:14px;padding:26px;text-align:center;cursor:pointer;transition:.2s}
+    .drop:hover{border-color:var(--accent);background:rgba(96,165,250,.08)}
+    .drop input{display:none}
+    .btn{appearance:none;border:1px solid rgba(255,255,255,.15);background:#1f2937;color:#fff;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer}
+    .btn.primary{background:linear-gradient(90deg,#2563eb,#0891b2);border:none}
+    .btn:disabled{opacity:.6;cursor:not-allowed}
+    .status{font-family:ui-monospace,Menlo,Consolas,monospace;background:#0b1020;border:1px solid rgba(255,255,255,.08);padding:10px 12px;border-radius:10px;color:var(--muted);white-space:pre-wrap;max-height:220px;overflow:auto}
+    .pill{display:inline-flex;align-items:center;gap:8px;padding:8px 10px;border-radius:999px;background:rgba(96,165,250,.15);color:#cfe4ff;font-weight:600;font-size:12px}
+    .footer{margin-top:18px;color:var(--muted);font-size:12px}
+    a{color:#9bd1ff}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    @media (max-width:720px){.grid{grid-template-columns:1fr}}
+  </style>
+
+  <!-- SheetJS para generar el Excel -->
+  <script src="https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <!-- Carga inicial de pdf.js (legacy, no-module) desde CDNJS -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.min.js"></script>
+  <script>
+    // Configurar el worker de pdf.js (necesario en modo no-modular)
+    if (window['pdfjsLib']) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.worker.min.js';
+    }
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <h1>PDF → Excel: Datos limpios <span class="pill">Local</span></h1>
+    <p class="lead">Abrí este archivo <strong>sin servidor</strong> (doble clic) y convertí tus PDFs en un Excel estructurado.</p>
+
+    <div class="card">
+      <div class="row">
+        <div class="col">
+          <label class="drop" id="drop">
+            <input id="file" type="file" accept="application/pdf" />
+            <div>
+              <strong>Soltá o elegí un PDF</strong><br>
+              <small>Se procesa localmente en tu navegador</small>
+            </div>
+          </label>
+        </div>
+        <div class="col">
+          <div class="grid">
+            <button id="btnProcess" class="btn primary" disabled>Procesar → Excel</button>
+            <button id="btnDownload" class="btn" disabled>Descargar Excel</button>
+          </div>
+          <div style="margin-top:12px" class="status" id="status">Esperando archivo…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      Si tu PDF es 100% escaneado (imagen sin texto), aplicá OCR primero y luego usá este HTML.
+    </div>
+  </div>
+
+<script>
+  // ----------------- Utilidades -----------------
+  function log(msg){
+    const el = document.getElementById('status');
+    el.textContent += "\n" + msg;
+    el.scrollTop = el.scrollHeight;
+  }
+  function clearLog(txt){
+    document.getElementById('status').textContent = txt || '';
+  }
+
+  // Regex similares a la versión Python
+  const RE_ORDER = /In riferimento a ORDINE CLIENTE n\.?\s*(\d+)\s+del\s+(\d{2}\/\d{2}\/\d{4})/i;
+  const RE_CLIENT = /\(CI=(\d+)\)\s+(.+)$/;
+  const RE_ITEM = /^([A-Z0-9\-]{3,})\s+(.+?)\s+(NR)\s+(\d+(?:\.\d+)?)\s+(\d{1,3}(?:\.\d{3})*,\d{2})\s+(\d{1,3}(?:\.\d{3})*,\d{2})\s+(N\d+(?:\.\d+)?)\s*$/;
+
+  function parseMoneyIT(s){
+    if(typeof s !== 'string') return null;
+    const v = s.trim().replaceAll('.', '').replace(',', '.');
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  async function ensurePdfJs(){
+    if(window.pdfjsLib){
+      return window.pdfjsLib;
+    }
+    // Carga defensiva si el script inicial no funcionó
+    await new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.min.js';
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('No se pudo cargar pdf.js desde CDN.'));
+      document.head.appendChild(s);
+    });
+    if(window.pdfjsLib){
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.worker.min.js';
+      return window.pdfjsLib;
+    }
+    throw new Error('pdfjsLib no quedó definido tras la carga.');
+  }
+
+  async function readPdfText(file){
+    const pdfjs = await ensurePdfJs();
+    const arrayBuffer = await file.arrayBuffer();
+    const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
+    const pdf = await loadingTask.promise;
+    const pages = [];
+    for(let i=1;i<=pdf.numPages;i++){
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const strings = content.items.map(it => it.str);
+      // Heurística simple: unir todos los fragmentos por saltos de línea
+      const txt = strings.join('\n');
+      pages.push(txt);
+    }
+    return pages;
+  }
+
+  function parseCleanRecords(pages){
+    const rows = [];
+    let orderNum = null, orderDate = null;
+    let pendingIdxs = [];
+
+    for(const pageText of pages){
+      const lines = (pageText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      for(const line of lines){
+        const mOrd = RE_ORDER.exec(line);
+        if(mOrd){
+          orderNum = mOrd[1];
+          orderDate = mOrd[2];
+          pendingIdxs = [];
+          continue;
+        }
+        const mItem = RE_ITEM.exec(line);
+        if(mItem && orderNum){
+          const code = mItem[1];
+          const desc = mItem[2].trim();
+          const um = mItem[3];
+          const qty = Number(mItem[4]);
+          const unitPrice = parseMoneyIT(mItem[5]);
+          const lineTotal = parseMoneyIT(mItem[6]);
+          const nature = mItem[7];
+
+          rows.push({
+            order_number: orderNum,
+            order_date: orderDate,
+            client_code: null,
+            client_name: null,
+            article_code: code,
+            description: desc,
+            um: um,
+            quantity: qty,
+            unit_price: unitPrice,
+            line_total: lineTotal,
+            vat_nature: nature,
+          });
+          pendingIdxs.push(rows.length-1);
+          continue;
+        }
+        const mCli = RE_CLIENT.exec(line);
+        if(mCli && orderNum){
+          const code = mCli[1];
+          const name = mCli[2].trim();
+          for(const idx of pendingIdxs){
+            rows[idx].client_code = code;
+            rows[idx].client_name = name;
+          }
+          pendingIdxs = [];
+          continue;
+        }
+      }
+    }
+    return rows;
+  }
+
+  function toWorkbook(rows){
+    const wsData = [];
+    const header = [
+      'order_number','order_date','client_code','client_name',
+      'article_code','description','um','quantity','unit_price','line_total','vat_nature'
+    ];
+    wsData.push(header);
+    for(const r of rows){
+      wsData.push([
+        r.order_number, r.order_date, r.client_code, r.client_name,
+        r.article_code, r.description, r.um, r.quantity, r.unit_price, r.line_total, r.vat_nature
+      ]);
+    }
+    const ws = XLSX.utils.aoa_to_sheet(wsData);
+    ws['!cols'] = header.map(h => ({wch: Math.max(12, String(h).length + 2)}));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'LineItems');
+    return wb;
+  }
+
+  function downloadWorkbook(wb, filename){
+    XLSX.writeFile(wb, filename);
+  }
+
+  // ----------------- UI lógica -----------------
+  const fileInput = document.getElementById('file');
+  const drop = document.getElementById('drop');
+  const btnProcess = document.getElementById('btnProcess');
+  const btnDownload = document.getElementById('btnDownload');
+
+  let currentFile = null;
+  let currentWorkbook = null;
+
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('hover'); });
+  drop.addEventListener('dragleave', e => drop.classList.remove('hover'));
+  drop.addEventListener('drop', e => {
+    e.preventDefault();
+    drop.classList.remove('hover');
+    const f = e.dataTransfer.files?.[0];
+    if(f){ fileInput.files = e.dataTransfer.files; fileChanged(); }
+  });
+
+  fileInput.addEventListener('change', fileChanged);
+  function fileChanged(){
+    currentFile = fileInput.files?.[0] || null;
+    currentWorkbook = null;
+    btnDownload.disabled = true;
+    btnProcess.disabled = !currentFile;
+    clearLog('Archivo seleccionado: ' + (currentFile ? currentFile.name : '—'));
+  }
+
+  btnProcess.addEventListener('click', async () => {
+    if(!currentFile) return;
+    btnProcess.disabled = true;
+    clearLog('Procesando…');
+    try{
+      log('Leyendo PDF con pdf.js…');
+      const pages = await readPdfText(currentFile);
+      log(`Páginas leídas: ${pages.length}`);
+      log('Extrayendo ítems…');
+      const rows = parseCleanRecords(pages);
+      log(`Ítems detectados: ${rows.length}`);
+      if(rows.length === 0){
+        log('⚠️ No se detectaron ítems con el patrón esperado.');
+        alert('No se detectaron ítems. Podés necesitar ajustar las expresiones regulares.');
+        btnProcess.disabled = false;
+        return;
+      }
+      log('Armando workbook…');
+      currentWorkbook = toWorkbook(rows);
+      log('Listo ✅ Podés descargar el Excel.');
+      btnDownload.disabled = false;
+    }catch(err){
+      console.error(err);
+      log('❌ Error: ' + (err && err.message ? err.message : err));
+      alert('Ocurrió un error al procesar el PDF. Mirá la consola para más detalles.');
+    }finally{
+      btnProcess.disabled = false;
+    }
+  });
+
+  btnDownload.addEventListener('click', () => {
+    if(!currentWorkbook) return;
+    const base = (currentFile?.name || 'pdf').replace(/\.pdf$/i, '');
+    downloadWorkbook(currentWorkbook, base + '_clean.xlsx');
+  });
+</script>
+</body>
+</html>
